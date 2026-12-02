@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 import threading
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from copy import deepcopy
@@ -19,6 +19,7 @@ from nanobot.session.manager import (
     EDIT_RECEIPT_KEY,
     GENERATION_HISTORY_KEYS,
     Session,
+    SessionHistoryPayload,
     SessionIdentity,
     SessionInfo,
     SessionPolicy,
@@ -753,6 +754,14 @@ class SessionState:
             None, lambda: self._store.migrate_history(name, collect), operation_name="migrate_history",
         )
 
+    async def project_session_messages(
+        self, key: str, project: Callable[[SessionHistoryPayload, Iterator[tuple[int, dict[str, Any]]]], _T],
+    ) -> _T | None:
+        """Read a committed header and lazy newest-first messages on a reader worker."""
+        return await self._execute(
+            key, lambda: self._store.project_session_messages(key, project), write=False, barrier=False,
+        )
+
     async def project_history(
         self, key: str, project: Callable[[HistoryReader], _T],
     ) -> _T:
@@ -1264,9 +1273,7 @@ class SessionState:
                 if old is not None:
                     session.policy = old.policy
                     session.metadata = deepcopy(old.metadata)
-                for name in (*_RESERVED_KEYS, "webui_recovery", "_last_summary", "_stopped_at_iteration_limit", EDIT_RECEIPT_KEY):
-                    session.metadata.pop(name, None)
-                for name in self._generation_exclusions:
+                for name in GENERATION_HISTORY_KEYS | self._generation_exclusions | {"_last_summary"}:
                     session.metadata.pop(name, None)
                 if session.policy.persist:
                     self._store.delete(key, preserve_archive=True)

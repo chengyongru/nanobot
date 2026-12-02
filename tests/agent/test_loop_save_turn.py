@@ -65,17 +65,12 @@ from nanobot.session.summary import (
     SUMMARY_CONTINUATION_TEXT,
     SessionSummaryCheckpoint,
 )
+from nanobot.session.title_generation import TITLE_GENERATION_MAX_TOKENS, clean_generated_title
 from nanobot.session.turn_continuation import (
     INTERNAL_CONTINUATION_META,
 )
-from nanobot.session.webui_turns import (
-    TITLE_GENERATION_MAX_TOKENS,
-    WEBUI_SESSION_METADATA_KEY,
-    WEBUI_TITLE_METADATA_KEY,
-    WebuiTurnCoordinator,
-    clean_generated_title,
-    maybe_generate_webui_title,
-)
+from nanobot.session.webui_titles import maybe_generate_webui_title
+from nanobot.session.webui_turns import WEBUI_SESSION_METADATA_KEY, WebuiTurnCoordinator
 from nanobot.triggers.local_session_turns import LOCAL_TRIGGER_META
 
 
@@ -407,7 +402,7 @@ def test_clean_generated_title_strips_reasoning_tags() -> None:
 async def test_generate_webui_title_only_for_marked_webui_sessions(tmp_path: Path) -> None:
     loop = _make_full_loop(tmp_path)
     loop.provider.chat_stream_with_retry = AsyncMock(
-        return_value=LLMResponse(content='"优化 WebUI 侧边栏。"', finish_reason="stop")
+        return_value=LLMResponse(content='{"summary":"调整侧边栏布局和层级","title":"优化 WebUI 侧边栏"}')
     )
     session = loop.sessions.get_or_create("websocket:chat-title")
     session.metadata[WEBUI_SESSION_METADATA_KEY] = True
@@ -428,25 +423,21 @@ async def test_generate_webui_title_only_for_marked_webui_sessions(tmp_path: Pat
 
     assert generated is True
     session = await loop.sessions.state.get(session.key)
-    assert session.metadata[WEBUI_TITLE_METADATA_KEY] == "优化 WebUI 侧边栏"
+    assert session.metadata["title"] == "优化 WebUI 侧边栏"
     loop.provider.chat_stream_with_retry.assert_awaited_once()
-    title_prompt = loop.provider.chat_stream_with_retry.await_args.args[0][-1]["content"]
-    assert f"User: {caption}\nAssistant:" in title_prompt
-    assert loop.provider.chat_stream_with_retry.await_args.kwargs["max_tokens"] == TITLE_GENERATION_MAX_TOKENS
-    assert (
-        loop.provider.chat_stream_with_retry.await_args.kwargs["reasoning_effort"]
-        is None
-    )
+    request = loop.provider.chat_stream_with_retry.await_args
+    payload = json.loads(request.args[0][-1]["content"])
+    assert payload["turns"] == [{"user": caption, "assistant": "可以，我会先调整布局和视觉层级。"}]
+    assert request.kwargs["max_tokens"] == TITLE_GENERATION_MAX_TOKENS
+    assert request.kwargs["reasoning_effort"] is None
 
 
 @pytest.mark.asyncio
 async def test_generate_webui_title_skips_plain_websocket_sessions(tmp_path: Path) -> None:
     loop = _make_full_loop(tmp_path)
-    loop.provider.chat_stream_with_retry = AsyncMock(
-        return_value=LLMResponse(content="Plain websocket title", finish_reason="stop")
-    )
     session = loop.sessions.get_or_create("websocket:custom-client")
     session.add_message("user", "hello from a custom websocket client")
+    session.add_message("assistant", "Hello, how can I help?")
     loop.sessions.save(session)
 
     generated = await maybe_generate_webui_title(
@@ -457,7 +448,8 @@ async def test_generate_webui_title_skips_plain_websocket_sessions(tmp_path: Pat
     )
 
     assert generated is False
-    assert WEBUI_TITLE_METADATA_KEY not in session.metadata
+    persisted = await loop.sessions.state.read(session.key)
+    assert persisted is not None and "title" not in persisted.metadata
     loop.provider.chat_stream_with_retry.assert_not_awaited()
 
 
@@ -482,7 +474,8 @@ async def test_generate_webui_title_ignores_command_only_sessions(tmp_path: Path
     )
 
     assert generated is False
-    assert WEBUI_TITLE_METADATA_KEY not in session.metadata
+    persisted = await loop.sessions.state.read(session.key)
+    assert persisted is not None and "title" not in persisted.metadata
     loop.provider.chat_stream_with_retry.assert_not_awaited()
 
 
@@ -507,7 +500,8 @@ async def test_generate_webui_title_ignores_cron_internal_turns(tmp_path: Path) 
     )
 
     assert generated is False
-    assert WEBUI_TITLE_METADATA_KEY not in session.metadata
+    persisted = await loop.sessions.state.read(session.key)
+    assert persisted is not None and "title" not in persisted.metadata
     loop.provider.chat_stream_with_retry.assert_not_awaited()
 
 
@@ -1380,11 +1374,10 @@ async def test_stop_during_committed_goal_checkpoint_settles_queued_command(
     loop.sessions.save(session)
     calls = 0
     model_progress: asyncio.Queue[int] = asyncio.Queue()
+    monkeypatch.setattr("nanobot.session.webui_turns.maybe_generate_webui_title", AsyncMock(return_value=False))
 
     async def respond(*args, **kwargs):
         nonlocal calls
-        if args and "You write short, neutral chat titles" in str(args[0]):
-            return LLMResponse(content="Goal checkpoint")
         calls += 1
         model_progress.put_nowait(calls)
         if calls == 3:

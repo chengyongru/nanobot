@@ -252,16 +252,16 @@ def test_codex_error_details_do_not_retain_arbitrary_messages(raw: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_codex_title_omits_effort_even_with_high_chat_reasoning(monkeypatch, tmp_path) -> None:
+async def test_codex_title_uses_low_effort_even_with_high_chat_reasoning(monkeypatch, tmp_path) -> None:
     from nanobot.session.manager import SessionManager
-    from nanobot.session.webui_turns import maybe_generate_webui_title
+    from nanobot.session.webui_titles import maybe_generate_webui_title
 
     _mock_codex_token(monkeypatch)
     requests: list[dict[str, Any]] = []
 
     async def fake_request(url, headers, body, **kwargs):
         requests.append(body)
-        return provider_base.LLMResponse(content="Context Compaction")
+        return provider_base.LLMResponse(content='{"summary":"How compaction works","title":"Context Compaction"}')
 
     monkeypatch.setattr("nanobot.providers.openai_codex_provider._request_codex", fake_request)
     provider = OpenAICodexProvider()
@@ -270,14 +270,15 @@ async def test_codex_title_omits_effort_even_with_high_chat_reasoning(monkeypatc
     session = sessions.get_or_create("websocket:default-effort-title")
     session.metadata["webui"] = True
     session.add_message("user", "Explain context compaction.")
+    session.add_message("assistant", "Compaction summarizes older messages.")
     sessions.save(session)
 
     assert await maybe_generate_webui_title(
         sessions=sessions, session_key=session.key,
-        provider=provider, model="openai-codex/gpt-6-astra",
+        provider=provider, model="openai-codex/gpt-5.6-sol",
     )
     assert len(requests) == 1
-    assert "effort" not in requests[0].get("reasoning", {})
+    assert requests[0]["reasoning"]["effort"] == "low"
     persisted = await sessions.state.read(session.key)
     assert persisted is not None
     assert persisted.metadata["title"] == "Context Compaction"
@@ -289,7 +290,7 @@ async def test_codex_title_failure_logs_request_purpose_and_safe_upstream_detail
     monkeypatch, tmp_path,
 ) -> None:
     from nanobot.session.manager import SessionManager
-    from nanobot.session.webui_turns import maybe_generate_webui_title
+    from nanobot.session.webui_titles import maybe_generate_webui_title
     from nanobot.utils.log_config import add_console_log_sink
 
     _mock_codex_token(monkeypatch)
@@ -321,6 +322,7 @@ async def test_codex_title_failure_logs_request_purpose_and_safe_upstream_detail
     session = sessions.get_or_create("websocket:diagnostic-title")
     session.metadata["webui"] = True
     session.add_message("user", "PRIVATE PROMPT MUST NOT APPEAR")
+    session.add_message("assistant", "PRIVATE ANSWER MUST NOT APPEAR")
     sessions.save(session)
     sink = io.StringIO()
     logger.enable("nanobot")

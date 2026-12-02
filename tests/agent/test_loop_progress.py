@@ -771,7 +771,9 @@ class TestToolEventProgress:
             LLMResponse(content="The late result is ready", tool_calls=[]),
         ])
 
-        async def chat_stream_with_retry(*, messages, on_content_delta, **kwargs):
+        async def chat_stream_with_retry(messages, on_content_delta=None, **kwargs):
+            if on_content_delta is None:
+                return LLMResponse(content='{"summary":"Background research follow-up","title":null}')
             requests.append([dict(message) for message in messages])
             response = next(responses)
             if len(requests) == 1:
@@ -1048,7 +1050,7 @@ class TestToolEventProgress:
     @pytest.mark.asyncio
     async def test_webui_title_generation_runs_after_turn_end(self, tmp_path: Path) -> None:
         bus = MessageBus()
-        provider = MagicMock()
+        provider = MagicMock(provider_name="test")
         provider.get_default_model.return_value = "test-model"
         title_started = asyncio.Event()
         release_title = asyncio.Event()
@@ -1061,7 +1063,7 @@ class TestToolEventProgress:
                 return LLMResponse(content="Done", tool_calls=[])
             title_started.set()
             await release_title.wait()
-            return LLMResponse(content="Generated title", tool_calls=[])
+            return LLMResponse(content='{"summary":"Exchanging greetings","title":"Generated title"}')
 
         provider.chat_stream_with_retry = AsyncMock(side_effect=chat_stream_with_retry)
         loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
@@ -1101,6 +1103,8 @@ class TestToolEventProgress:
 
         assert isinstance(session_updated.event, SessionUpdatedEvent)
         assert session_updated.event.scope == "metadata"
+        persisted = await loop.sessions.state.read("websocket:chat1")
+        assert persisted is not None and persisted.metadata["title"] == "Generated title"
         assert provider.chat_stream_with_retry.await_count == 2
 
     @pytest.mark.asyncio
