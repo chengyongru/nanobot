@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 import threading
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from copy import deepcopy
@@ -19,7 +19,6 @@ from nanobot.session.manager import (
     EDIT_RECEIPT_KEY,
     GENERATION_HISTORY_KEYS,
     Session,
-    SessionHistoryPayload,
     SessionIdentity,
     SessionInfo,
     SessionPolicy,
@@ -752,14 +751,6 @@ class SessionState:
     ) -> None:
         await self._execute(
             None, lambda: self._store.migrate_history(name, collect), operation_name="migrate_history",
-        )
-
-    async def project_session_messages(
-        self, key: str, project: Callable[[SessionHistoryPayload, Iterator[tuple[int, dict[str, Any]]]], _T],
-    ) -> _T | None:
-        """Read a committed header and lazy newest-first messages on a reader worker."""
-        return await self._execute(
-            key, lambda: self._store.project_session_messages(key, project), write=False, barrier=False,
         )
 
     async def project_history(

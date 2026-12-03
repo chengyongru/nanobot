@@ -16,10 +16,11 @@ from nanobot.bus.queue import MessageBus
 from nanobot.channels.manager import ChannelManager
 from nanobot.channels.websocket.runtime import WebSocketChannel
 from nanobot.config.schema import Config, ModelPresetConfig
-from nanobot.providers.base import LLMProvider, LLMResponse
+from nanobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from nanobot.runtime_context import public_history_message
 from nanobot.session.manager import SessionManager
 from nanobot.session.webui_turns import clear_websocket_turns
+from nanobot.webui.mcp import register_nanobot_op_tools
 from nanobot.webui.session_list_index import list_webui_sessions
 
 
@@ -114,6 +115,32 @@ async def test_webui_admission_executes_with_the_routed_session(runtime: _Runtim
                 if record["role"] == "user"] == ["hello"]
         assert session.metadata["webui"] is True
     assert runtime.provider.calls == 2
+
+
+async def test_agent_can_name_its_chat_via_builtin_mcp(runtime: _Runtime, monkeypatch: pytest.MonkeyPatch) -> None:
+    await register_nanobot_op_tools(runtime.loop.tools, runtime.sessions, runtime.bus)
+    tool = "mcp_nanobot_op_rename_session"
+    calls = iter([
+        ToolCallRequest(id="discover", name="tool_search", arguments={"query": tool}),
+        ToolCallRequest(id="rename", name="call_tool", arguments={"name": tool, "arguments": {"title": "Book exchange"}}),
+    ])
+
+    async def chat(messages, **kwargs):
+        if call := next(calls, None):
+            return LLMResponse(content=None, tool_calls=[call], finish_reason="tool_calls")
+        return LLMResponse(content="Here is an invitation.", finish_reason="stop")
+
+    monkeypatch.setattr(runtime.provider, "chat", chat)
+    key = "websocket:books"
+    await runtime.execute(await runtime.message("books", "Help me plan a book exchange"))
+    await runtime.execute(await runtime.message("books", "Shorten the invitation"))
+    session = await runtime.sessions.state.read(key)
+    assert session is not None
+    first, follow_up = [row for row in session.messages if row["role"] == "user"]
+    assert session.metadata["title"] == "Book exchange"
+    assert tool in first["content"]
+    assert '"Book exchange"' in follow_up["content"]
+    assert public_history_message(follow_up)["content"] == "Shorten the invitation"
 
 
 async def test_preset_draft_appears_in_history_only_after_the_first_prompt(runtime: _Runtime) -> None:

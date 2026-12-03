@@ -1,135 +1,79 @@
-import asyncio
-import json
-from unittest.mock import AsyncMock, Mock
+from dataclasses import replace
 
+import pytest
+
+from nanobot.agent.tools.context import RequestContext
+from nanobot.bus.outbound_events import SessionUpdatedEvent
 from nanobot.bus.queue import MessageBus
-from nanobot.bus.runtime_events import RuntimeEventContext, TurnCompleted
-from nanobot.providers.base import LLMProvider, LLMResponse
 from nanobot.session.manager import SessionManager
-from nanobot.session.webui_titles import maybe_generate_webui_title
-from nanobot.session.webui_turns import WebuiTurnCoordinator
-from nanobot.utils.llm_runtime import LLMRuntime
+from nanobot.session.recovery import REQUEST_ORIGIN_METADATA_KEY
+from nanobot.session.webui_titles import set_webui_title
+from nanobot.webui.metadata import WEBUI_SESSION_TOOLS_METADATA_KEY
 
 _KEY = "websocket:work"
 
 
-async def _append(sessions, question, answer):
+@pytest.fixture
+async def turn(tmp_path):
+    sessions = SessionManager(tmp_path)
     draft = await sessions.state.get(_KEY)
-    draft.metadata["webui"] = True
-    draft.add_message("user", question)
-    draft.add_message("assistant", answer)
+    draft.metadata.update({"webui": True, REQUEST_ORIGIN_METADATA_KEY: {"turn_id": "turn-1"}})
+    draft.add_message("user", "Plan a book exchange")
+    await sessions.state.prepare_input(draft)
+    context = RequestContext(
+        "websocket", "work", session_key=_KEY, session_generation=draft.generation,
+        metadata={"webui": True, WEBUI_SESSION_TOOLS_METADATA_KEY: True}, turn_id="turn-1",
+    )
+    try:
+        yield sessions, MessageBus(), context, draft
+    finally:
+        await sessions.state.aclose()
+
+
+async def test_rename_survives_turn_save_and_notifies_chat_once(turn):
+    sessions, bus, context, draft = turn
+    title = "Book exchange"
+    assert await set_webui_title(sessions=sessions, bus=bus, context=context, title=title)
+    draft.add_message("assistant", "Here is an invitation.")
     await sessions.state.finish_turn(draft)
-    return draft.generation
+    assert draft.metadata["title"] == title
+    before = await sessions.state.read_header(_KEY)
+    assert not await set_webui_title(sessions=sessions, bus=bus, context=context, title=title)
+    assert (await sessions.state.read_header(_KEY)).revision == before.revision
+    assert bus.outbound_size == 1
+    message = await bus.consume_outbound()
+    assert (message.channel, message.chat_id) == ("websocket", "work")
+    assert isinstance(message.event, SessionUpdatedEvent) and message.event.scope == "metadata"
 
 
-def _answer(summary, title):
-    return LLMResponse(content=json.dumps({"summary": summary, "title": title}))
+async def test_manual_rename_wins_even_after_request_admission(turn):
+    sessions, bus, context, _ = turn
+    legacy_topic = {"auto_title": "Book exchange"}
+    await sessions.state.update_metadata(_KEY, {
+        "title": "Keep this", "title_user_edited": True, "webui_topic": legacy_topic,
+    })
+    before = await sessions.state.read_header(_KEY)
+    assert not await set_webui_title(sessions=sessions, bus=bus, context=context, title="Invitation")
+    after = await sessions.state.read_header(_KEY)
+    assert (after.metadata, after.revision) == (before.metadata, before.revision)
+    assert bus.outbound_size == 0
 
 
-async def test_followup_checkpoints_summary_and_retries_invalid_reply_without_renaming(tmp_path):
-    sessions = SessionManager(tmp_path)
-    provider = Mock(spec=LLMProvider, provider_name="test")
-    provider.chat_stream_with_retry = AsyncMock(side_effect=[
-        _answer("Plan a book exchange", "Community book exchange"),
-        LLMResponse(content='{"summary":"partial', finish_reason="length"),
-        _answer("Shorten the invitation for the book exchange", None),
-    ])
-
-    async def update():
-        return await maybe_generate_webui_title(sessions=sessions, session_key=_KEY, provider=provider, model="test")
-
-    try:
-        await _append(sessions, "Plan a community book exchange", "Here is an invitation.")
-        assert await update()
-        first = (await sessions.state.read_header(_KEY)).metadata
-        await _append(sessions, "Shorten it", "Here is a shorter invitation.")
-        assert not await update()
-        assert (await sessions.state.read_header(_KEY)).metadata == first
-        assert not await update()  # Summary advanced, but no visible rename.
-        current = (await sessions.state.read_header(_KEY)).metadata
-        assert current["title"] == first["title"]
-        assert current["webui_topic"]["cursor"] != first["webui_topic"]["cursor"]
-        assert current["webui_topic"]["summary"] == "Shorten the invitation for the book exchange"
-        assert not await update()
-        assert provider.chat_stream_with_retry.await_count == 3
-        prompt = json.loads(provider.chat_stream_with_retry.await_args.args[0][-1]["content"])
-        assert prompt == {"summary": first["webui_topic"]["summary"], "title": first["title"],
-                          "turns": [{"user": "Shorten it", "assistant": "Here is a shorter invitation."}]}
-    finally:
-        await sessions.state.aclose()
-
-
-async def test_legacy_manual_name_is_preserved_while_auto_topic_advances(tmp_path):
-    sessions = SessionManager(tmp_path)
-    await _append(sessions, "Plan a weekend hike", "Try the hill trail.")
-    await sessions.state.update_metadata(_KEY, {"title": "Keep this", "title_user_edited": True})
-    provider = Mock(spec=LLMProvider, provider_name="test")
-    provider.chat_stream_with_retry = AsyncMock(return_value=_answer("Plan a hike", "Hill trail hike"))
-    try:
-        assert not await maybe_generate_webui_title(sessions=sessions, session_key=_KEY, provider=provider, model="test")
-        metadata = (await sessions.state.read_header(_KEY)).metadata
-        assert (metadata["title"], metadata["webui_topic"]["auto_title"]) == ("Keep this", "Hill trail hike")
-    finally:
-        await sessions.state.aclose()
-
-
-async def test_slow_title_is_superseded_by_latest_completed_task(tmp_path):
-    sessions = SessionManager(tmp_path)
-    started, release = asyncio.Event(), asyncio.Event()
-    seen = []
-
-    async def generate(messages, **kwargs):
-        seen.append(json.loads(messages[-1]["content"]))
-        if len(seen) == 1:
-            started.set()
-            await release.wait()
-            return _answer("Design a badge", "Badge design")
-        return _answer("New task is the drinks menu", "Picnic drinks menu")
-
-    generation = await _append(sessions, "Design a badge", "Here is the badge.")
-    provider = Mock(spec=LLMProvider, provider_name="test")
-    provider.chat_stream_with_retry = generate
-    runtime = LLMRuntime.capture(provider, "test", context_window_tokens=1000)
-    ctx = RuntimeEventContext("websocket", "work", _KEY, {"webui": True}, session_generation=generation)
-    completed = TurnCompleted(ctx, runtime=runtime)
-    tasks = []
-    bus = Mock(spec=MessageBus)
-    coordinator = WebuiTurnCoordinator(bus, sessions, lambda coro: tasks.append(asyncio.create_task(coro)))
-    try:
-        coordinator._schedule_title_update_from_event(completed)
-        await asyncio.wait_for(started.wait(), timeout=5)
-        await _append(sessions, "Thanks", "You're welcome.")
-        coordinator._schedule_title_update_from_event(completed)
-        await _append(sessions, "New task: draft the drinks menu", "Here is a menu.")
-        coordinator._schedule_title_update_from_event(completed)
-        release.set()
-        await asyncio.gather(*tasks)
-        assert len(tasks) == 1 and len(seen) == 2
-        assert seen[-1]["turns"][-1]["user"] == "New task: draft the drinks menu"
-        assert (await sessions.state.read_header(_KEY)).metadata["title"] == "Picnic drinks menu"
-        bus.publish_outbound.assert_awaited_once()
-    finally:
-        release.set()
-        await asyncio.gather(*tasks)
-        await sessions.state.aclose()
-
-
-async def test_old_model_result_cannot_write_into_a_reset_session(tmp_path):
-    sessions = SessionManager(tmp_path)
-    generation = await _append(sessions, "Design a badge", "Here is the badge.")
-
-    async def generate(*args, **kwargs):
+@pytest.mark.parametrize("replace_generation", [True, False], ids=["reset", "new-turn"])
+async def test_stale_request_cannot_rename_current_turn(turn, replace_generation):
+    sessions, bus, context, _ = turn
+    if replace_generation:
         await sessions.state.reset(_KEY)
-        return _answer("Design a badge", "Badge design")
+    else:
+        await sessions.state.update_metadata(_KEY, {REQUEST_ORIGIN_METADATA_KEY: {"turn_id": "turn-2"}})
+    assert not await set_webui_title(sessions=sessions, bus=bus, context=context, title="Stale name")
+    assert "title" not in (await sessions.state.read_header(_KEY)).metadata
+    assert bus.outbound_size == 0
 
-    provider = Mock(spec=LLMProvider, provider_name="test")
-    provider.chat_stream_with_retry = generate
-    try:
-        assert not await maybe_generate_webui_title(
-            sessions=sessions, session_key=_KEY, provider=provider, model="test", expected_generation=generation,
-        )
-        header = await sessions.state.read_header(_KEY)
-        assert header.generation != generation
-        assert header.metadata == {"webui": True}
-    finally:
-        await sessions.state.aclose()
+
+@pytest.mark.parametrize("route", [{"metadata": {"webui": True}}, {"chat_id": "another-chat"}])
+async def test_title_requires_own_webui_route(turn, route):
+    sessions, bus, context, _ = turn
+    assert not await set_webui_title(sessions=sessions, bus=bus, context=replace(context, **route), title="Wrong chat")
+    assert "title" not in (await sessions.state.read_header(_KEY)).metadata
+    assert bus.outbound_size == 0

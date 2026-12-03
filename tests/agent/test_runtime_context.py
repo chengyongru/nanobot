@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,8 +20,7 @@ from nanobot.runtime_context import (
     webui_quote_runtime_context,
 )
 from nanobot.sdk.types import snapshot_from_session
-from nanobot.session.manager import SessionManager, message_preview_text
-from nanobot.session.title_inputs import TitleTurn, collect_title_delta
+from nanobot.session.manager import message_preview_text
 from nanobot.webui.transcript import _session_user_event
 
 
@@ -154,7 +152,7 @@ def test_sdk_snapshot_hides_runtime_context() -> None:
     assert snapshot.messages == [{"role": "user", "content": "visible user text"}]
 
 
-def test_webui_preview_title_and_backfill_hide_runtime_context(tmp_path: Path) -> None:
+def test_webui_preview_and_backfill_hide_runtime_context() -> None:
     block = RuntimeContextBlock(source="goal", content="private goal context")
     content, marker = append_runtime_context("visible user text", [block])
     persisted = {
@@ -162,15 +160,7 @@ def test_webui_preview_title_and_backfill_hide_runtime_context(tmp_path: Path) -
         "content": content,
         RUNTIME_CONTEXT_HISTORY_META: marker,
     }
-    sessions = SessionManager(tmp_path)
-    session = sessions.get_or_create("websocket:chat")
-    session.add_message(**persisted)
-    session.add_message("assistant", "visible reply")
-    sessions.save(session)
-
     assert message_preview_text(persisted) == "visible user text"
-    delta = sessions.project_session_messages(session.key, lambda _, rows: collect_title_delta(rows))
-    assert delta is not None and delta.turns == (TitleTurn("visible user text", "visible reply"),)
     event = _session_user_event("websocket:chat", persisted)
     assert event is not None
     assert event["text"] == "visible user text"

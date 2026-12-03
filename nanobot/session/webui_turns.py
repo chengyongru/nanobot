@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Any, cast
 from uuid import uuid4
 
@@ -16,7 +16,6 @@ from nanobot.bus.outbound_events import (
     GoalStateSyncEvent,
     GoalStatusEvent,
     RuntimeModelUpdatedEvent,
-    SessionUpdatedEvent,
     TurnEndEvent,
     TurnModelUpdatedEvent,
     UserInputEvent,
@@ -44,8 +43,6 @@ from nanobot.session.session_messages import (
     session_message_public_metadata,
 )
 from nanobot.session.sqlite_store import SessionConflictError
-from nanobot.session.webui_titles import maybe_generate_webui_title
-from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.webui.goal_state import goal_state_ws_blob
 from nanobot.webui.metadata import (
     WEBSOCKET_TURN_OWNER_METADATA_KEY,
@@ -369,9 +366,7 @@ class WebuiTurnCoordinator:
 
     bus: MessageBus
     sessions: SessionManager
-    schedule_background: Callable[[Awaitable[None]], None]
     recovery: RecoveryCoordinator | None = None
-    _title_requests: dict[str, tuple[RuntimeEventContext, LLMRuntime]] = field(default_factory=dict, init=False)
 
     def subscribe(self) -> Callable[[], None]:
         """Subscribe this coordinator to runtime events."""
@@ -546,7 +541,6 @@ class WebuiTurnCoordinator:
                     update_star_prompt("completed", turn_id=turn_id)
                 except (OSError, ValueError, TimeoutError):
                     logger.warning("Could not persist Star invitation usage")
-        self._schedule_title_update_from_event(event)
 
     async def _handle_goal_state_changed(self, event: GoalStateChanged) -> None:
         if not self._is_websocket_event(event.context):
@@ -617,59 +611,5 @@ class WebuiTurnCoordinator:
                     failure_attempts=failure_attempts,
                 ),
                 metadata=msg.metadata,
-            )
-        )
-
-    def _schedule_title_update_from_event(self, event: TurnCompleted) -> None:
-        ctx = event.context
-        title_llm = event.runtime
-        if (
-            event.outcome != "completed"
-            or ctx.metadata.get(WEBUI_SESSION_METADATA_KEY) is not True
-            or ctx.session_key != webui_session_key(ctx.chat_id)
-            or not isinstance(title_llm, LLMRuntime)
-        ):
-            return
-
-        key = ctx.session_key
-        running = key in self._title_requests
-        self._title_requests[key] = (ctx, title_llm)
-        if running:
-            return
-
-        async def _generate_title_and_notify() -> None:
-            try:
-                while True:
-                    request = self._title_requests[key]
-                    context, runtime = request
-                    changed = await maybe_generate_webui_title(
-                        sessions=self.sessions, session_key=key, provider=runtime.provider, model=runtime.model,
-                        expected_generation=context.session_generation,
-                        is_current=lambda: self._title_requests[key] is request,
-                    )
-                    if changed:
-                        await self._publish_session_metadata_updated(
-                            channel=context.channel, chat_id=context.chat_id, metadata=context.metadata,
-                        )
-                    if self._title_requests[key] is request:
-                        break
-            finally:
-                self._title_requests.pop(key, None)
-
-        self.schedule_background(_generate_title_and_notify())
-
-    async def _publish_session_metadata_updated(
-        self,
-        *,
-        channel: str,
-        chat_id: str,
-        metadata: dict[str, Any],
-    ) -> None:
-        await self.bus.publish_outbound(
-            outbound_message_for_event(
-                channel=channel,
-                chat_id=chat_id,
-                event=SessionUpdatedEvent(scope="metadata"),
-                metadata=metadata,
             )
         )
