@@ -31,6 +31,7 @@ export function useSessions(includeArchived = false): {
   createChat: (
     workspaceScope?: WorkspaceScopePayload | null,
     modelPreset?: string | null,
+    initialMessage?: string,
   ) => Promise<string>;
   forkChat: (sourceChatId: string, beforeUserIndex: number, title?: string) => Promise<string>;
   deleteChat: (
